@@ -1,0 +1,24 @@
+[package]
+name = "limusic-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "limusic-tui"
+path = "src/main.rs"
+
+[dependencies]
+innertube = { path = "../innertube" }
+player = { path = "../player" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+futures-util = { workspace = true }
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "6"
+rand = "0.8"
