@@ -681,6 +681,11 @@ impl Player {
         self.mpv().get_property::<bool>("pause").unwrap_or(false)
     }
 
+    /// JSON list of audio output devices known to mpv (`[{"name": ..., "description": ...}]`).
+    pub fn audio_device_list_json(&self) -> Option<String> {
+        self.mpv().get_property::<String>("audio-device-list").ok()
+    }
+
     pub fn play(&self) -> Result<(), Error> {
         self.mpv().set_property("pause", false)?;
         Ok(())

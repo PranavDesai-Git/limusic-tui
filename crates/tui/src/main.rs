@@ -1,8 +1,10 @@
 mod app;
 mod audio_watch;
+mod lyrics;
 mod resolver;
 mod session;
 mod ui;
+mod updater;
 
 use std::io;
 use std::sync::Arc;
@@ -20,14 +22,23 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use tokio::sync::mpsc;
 
 use app::{
-    browse_item_to_song, App, BgEvent, DetailPage, InputMode, LibraryCategory, LibraryEntry,
-    Modal, PromptAction, SearchEntry, Tab,
+    browse_item_to_song, App, BgEvent, DetailPage, ExitAction, InputMode, LibraryCategory,
+    LibraryEntry, Modal, PromptAction, SearchEntry, Tab,
 };
 use resolver::StreamResolver;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let diag = std::env::args().any(|a| a == "--diag");
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", updater::version_banner());
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--update" || a == "update") {
+        return updater::run_cli_update().await;
+    }
+    let diag = args.iter().any(|a| a == "--diag");
+    let no_auto_update = args.iter().any(|a| a == "--no-auto-update");
     let loaded = session::load_session();
     let it = InnerTube::new(loaded.session, None)?;
     if it.visitor_data().is_none() {
@@ -55,6 +66,7 @@ async fn main() -> Result<()> {
 
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgEvent>();
     audio_watch::spawn(bg_tx.clone());
+    updater::spawn_startup_check(bg_tx.clone(), no_auto_update);
 
     let auth_label = if it.is_logged_in() {
         format!("signed in: {}", loaded.source)
@@ -91,6 +103,8 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut term_events = EventStream::new();
+    let mut anim_interval = tokio::time::interval(std::time::Duration::from_millis(60));
+    anim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !app.should_quit {
         terminal.draw(|f| ui::draw(f, &app))?;
@@ -107,12 +121,30 @@ async fn main() -> Result<()> {
             Some(bev) = bg_rx.recv() => {
                 app.handle_bg_event(bev);
             }
+            _ = anim_interval.tick() => {
+                app.on_anim_tick();
+            }
         }
     }
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
+
+    let exit_action = app.exit_action;
+    drop(app);
+
+    if let Some(action) = exit_action {
+        match action {
+            ExitAction::CargoUpdateAndRestart => {
+                updater::run_cargo_install_update()?;
+                updater::restart_into_current_exe()?;
+            }
+            ExitAction::Restart => {
+                updater::restart_into_current_exe()?;
+            }
+        }
+    }
 
     Ok(())
 }
@@ -275,6 +307,16 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.tab = Tab::Queue;
             return;
         }
+        KeyCode::Char('4') | KeyCode::Char('L') => {
+            app.detail_stack.clear();
+            app.tab = Tab::Lyrics;
+            app.ensure_lyrics_for_current();
+            return;
+        }
+        KeyCode::Char('v') => {
+            app.toggle_kitty();
+            return;
+        }
         KeyCode::Char('/') => {
             app.detail_stack.clear();
             app.tab = Tab::Search;
@@ -321,6 +363,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.toggle_autoplay();
             return;
         }
+        KeyCode::Char('U') => {
+            app.trigger_update_action();
+            return;
+        }
+        KeyCode::Char(',') => {
+            app.nudge_lyrics_offset(-250);
+            return;
+        }
+        KeyCode::Char('.') => {
+            app.nudge_lyrics_offset(250);
+            return;
+        }
         _ => {}
     }
 
@@ -334,6 +388,28 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         Tab::Library => handle_library_key(app, key),
         Tab::Search => handle_search_key(app, key),
         Tab::Queue => handle_queue_key(app, key),
+        Tab::Lyrics => handle_lyrics_key(app, key),
+    }
+}
+
+fn handle_lyrics_key(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            app.lyrics_scroll = app.lyrics_scroll.saturating_add(1);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            app.lyrics_scroll = app.lyrics_scroll.saturating_sub(1);
+        }
+        KeyCode::Char('g') => {
+            app.lyrics_scroll = 0;
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.lyrics_scroll = app.lyrics_scroll.saturating_add(8);
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.lyrics_scroll = app.lyrics_scroll.saturating_sub(8);
+        }
+        _ => {}
     }
 }
 

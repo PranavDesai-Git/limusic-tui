@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use innertube::{
     AlbumPage, ArtistPage, BrowseItem, Clients, HistoryGroup, InnerTube, PlaylistPage,
@@ -8,14 +10,30 @@ use player::{Player, PlayerEvent};
 use rand::seq::SliceRandom;
 use tokio::sync::mpsc;
 
+use crate::lyrics::{self, LyricsData};
 use crate::resolver::{ResolvedStream, StreamResolver};
 use crate::session::LastPlaylist;
+use crate::updater::{self, AvailableUpdate, UpdateNotice};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LyricsState {
+    Idle,
+    Loading,
+    Loaded(LyricsData),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitAction {
+    Restart,
+    CargoUpdateAndRestart,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Library,
     Search,
     Queue,
+    Lyrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +238,12 @@ pub enum BgEvent {
     PlaylistOp(Result<PlaylistOpDone, String>),
     PickerPlaylistsLoaded(Vec<LastPlaylist>),
     AudioOutputUnplugged,
+    UpdateNotice(UpdateNotice),
+    ManualUpdateCheck(Result<Option<AvailableUpdate>, String>),
+    LyricsLoaded {
+        video_id: String,
+        data: LyricsData,
+    },
 }
 
 pub struct App {
@@ -231,8 +255,10 @@ pub struct App {
     pub auth_label: String,
 
     pub should_quit: bool,
+    pub exit_action: Option<ExitAction>,
     pub show_help: bool,
     pub modal: Option<Modal>,
+    pub update_notice: Option<UpdateNotice>,
     pub tab: Tab,
     pub input_mode: InputMode,
     pub status: String,
@@ -263,6 +289,7 @@ pub struct App {
     pub is_playing: bool,
     pub is_paused: bool,
     pub position_secs: f64,
+    pub position_updated_at: Instant,
     pub duration_secs: f64,
     pub volume: i64,
     pub shuffle: bool,
@@ -270,6 +297,18 @@ pub struct App {
     pub autoplay: bool,
     pub autoplay_fetched_len: Option<usize>,
     pub radio_in_flight: bool,
+
+    // Lyrics & Kitty animation state
+    pub anim_tick: u64,
+    pub show_kitty: bool,
+    pub lyrics_video_id: Option<String>,
+    pub lyrics_state: LyricsState,
+    pub lyrics_cache: HashMap<String, LyricsData>,
+    pub lyrics_scroll: usize,
+    pub lyrics_offset_ms: i64,
+
+    #[cfg(not(target_os = "linux"))]
+    pub mpv_device_monitor: crate::audio_watch::MpvDeviceMonitor,
 }
 
 impl App {
@@ -290,8 +329,10 @@ impl App {
             bg_tx,
             auth_label,
             should_quit: false,
+            exit_action: None,
             show_help: false,
             modal: None,
+            update_notice: None,
             tab: Tab::Library,
             input_mode: InputMode::Normal,
             status: "Ready — press ? for keybindings".to_owned(),
@@ -313,6 +354,7 @@ impl App {
             is_playing: false,
             is_paused: false,
             position_secs: 0.0,
+            position_updated_at: Instant::now(),
             duration_secs: 0.0,
             volume,
             shuffle: false,
@@ -320,6 +362,15 @@ impl App {
             autoplay: true,
             autoplay_fetched_len: None,
             radio_in_flight: false,
+            anim_tick: 0,
+            show_kitty: true,
+            lyrics_video_id: None,
+            lyrics_state: LyricsState::Idle,
+            lyrics_cache: HashMap::new(),
+            lyrics_scroll: 0,
+            lyrics_offset_ms: 0,
+            #[cfg(not(target_os = "linux"))]
+            mpv_device_monitor: crate::audio_watch::MpvDeviceMonitor::default(),
         }
     }
 
@@ -612,7 +663,10 @@ impl App {
         self.play_generation = self.play_generation.wrapping_add(1);
         self.preloaded_for_gen = None;
         self.position_secs = 0.0;
+        self.position_updated_at = Instant::now();
         self.duration_secs = 0.0;
+        self.lyrics_offset_ms = 0;
+        self.lyrics_scroll = 0;
         self.status = format!("Resolving: {} — {}...", track.title, track.artists);
 
         let resolver = self.resolver.clone();
@@ -629,7 +683,65 @@ impl App {
             });
         });
 
+        self.ensure_lyrics_for_current();
         self.maybe_autoplay_radio(index);
+    }
+
+    pub fn effective_position_secs(&self) -> f64 {
+        let pos = if self.is_playing && !self.is_paused {
+            self.position_secs + self.position_updated_at.elapsed().as_secs_f64()
+        } else {
+            self.position_secs
+        };
+        if self.duration_secs > 0.0 {
+            pos.min(self.duration_secs)
+        } else {
+            pos
+        }
+    }
+
+    pub fn ensure_lyrics_for_current(&mut self) {
+        let Some(track) = self.current_track().cloned() else {
+            self.lyrics_video_id = None;
+            self.lyrics_state = LyricsState::Idle;
+            return;
+        };
+        if self.lyrics_video_id.as_deref() == Some(&track.video_id)
+            && !matches!(self.lyrics_state, LyricsState::Idle)
+        {
+            return;
+        }
+        self.lyrics_video_id = Some(track.video_id.clone());
+        self.lyrics_scroll = 0;
+        if let Some(cached) = self.lyrics_cache.get(&track.video_id).cloned() {
+            self.lyrics_state = LyricsState::Loaded(cached);
+            return;
+        }
+        self.lyrics_state = LyricsState::Loading;
+        let it = self.it.clone();
+        let clients = self.clients.clone();
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let data = lyrics::fetch_lyrics(&it, &clients, &track).await;
+            let _ = tx.send(BgEvent::LyricsLoaded {
+                video_id: track.video_id,
+                data,
+            });
+        });
+    }
+
+    pub fn nudge_lyrics_offset(&mut self, delta_ms: i64) {
+        self.lyrics_offset_ms += delta_ms;
+        let secs = self.lyrics_offset_ms as f64 / 1000.0;
+        self.status = format!("Lyrics sync offset: {secs:+.2}s");
+    }
+
+    pub fn toggle_kitty(&mut self) {
+        self.show_kitty = !self.show_kitty;
+        self.status = format!(
+            "Vibing kitty: {}",
+            if self.show_kitty { "ON" } else { "OFF" }
+        );
     }
 
     pub fn maybe_autoplay_radio(&mut self, index: usize) {
@@ -781,6 +893,7 @@ impl App {
         };
         if self.player.seek(target).is_ok() {
             self.position_secs = target;
+            self.position_updated_at = Instant::now();
         }
     }
 
@@ -1242,10 +1355,19 @@ impl App {
 
     pub fn handle_player_event(&mut self, ev: PlayerEvent) {
         match ev {
-            PlayerEvent::Position(pos) => self.position_secs = pos,
+            PlayerEvent::Position(pos) => {
+                self.position_secs = pos;
+                self.position_updated_at = Instant::now();
+            }
             PlayerEvent::Duration(dur) => self.duration_secs = dur,
-            PlayerEvent::Playing(playing) => self.is_playing = playing,
-            PlayerEvent::Paused(paused) => self.is_paused = paused,
+            PlayerEvent::Playing(playing) => {
+                self.is_playing = playing;
+                self.position_updated_at = Instant::now();
+            }
+            PlayerEvent::Paused(paused) => {
+                self.is_paused = paused;
+                self.position_updated_at = Instant::now();
+            }
             PlayerEvent::TrackEnded => {
                 if let Some(next_idx) = self.next_index() {
                     if self.preloaded_for_gen == Some(self.play_generation)
@@ -1256,9 +1378,13 @@ impl App {
                         self.play_generation = self.play_generation.wrapping_add(1);
                         self.preloaded_for_gen = None;
                         self.position_secs = 0.0;
+                        self.position_updated_at = Instant::now();
+                        self.lyrics_offset_ms = 0;
+                        self.lyrics_scroll = 0;
                         if let Some(t) = self.current_track() {
                             self.status = format!("Playing: {} — {}", t.title, t.artists);
                         }
+                        self.ensure_lyrics_for_current();
                         self.maybe_preload_next();
                         self.maybe_autoplay_radio(next_idx);
                     } else {
@@ -1271,6 +1397,7 @@ impl App {
             }
             PlayerEvent::Looped => {
                 self.position_secs = 0.0;
+                self.position_updated_at = Instant::now();
             }
             PlayerEvent::TrackFailed(err) => {
                 self.status = format!("Track failed: {err}");
@@ -1468,6 +1595,7 @@ impl App {
                         let _ = self.player.play();
                         self.is_playing = true;
                         self.is_paused = false;
+                        self.position_updated_at = Instant::now();
                         if let Some(t) = self.queue.get(queue_index) {
                             self.status = format!(
                                 "Playing ({}): {} — {}",
@@ -1528,6 +1656,120 @@ impl App {
             }
             BgEvent::AudioOutputUnplugged => {
                 self.pause_for_output_unplug("Paused (earphones unplugged)");
+            }
+            BgEvent::UpdateNotice(notice) => {
+                self.status = match &notice {
+                    UpdateNotice::AutoApplied { version } => {
+                        format!("Auto-updated to v{version} — press 'U' to restart now")
+                    }
+                    UpdateNotice::NeedsElevation { version } => {
+                        if cfg!(windows) {
+                            format!(
+                                "Update v{version} available — run as Admin: limusic-tui --update"
+                            )
+                        } else {
+                            format!("Update v{version} available — run: sudo limusic-tui --update")
+                        }
+                    }
+                    UpdateNotice::ManualAvailable { version } => {
+                        format!("Update v{version} available — press 'U' to update")
+                    }
+                    UpdateNotice::SourceAvailable { short_sha } => {
+                        format!("Update available ({short_sha}) — press 'U' to update")
+                    }
+                };
+                self.update_notice = Some(notice);
+            }
+            BgEvent::ManualUpdateCheck(res) => match res {
+                Ok(None) => {
+                    self.status = format!("Already up to date ({})", updater::version_banner());
+                }
+                Ok(Some(AvailableUpdate::Release {
+                    version,
+                    asset_url: Some(url),
+                    sha256,
+                    sha256_url,
+                })) => {
+                    self.status = format!("Downloading v{version}...");
+                    let tx = self.bg_tx.clone();
+                    tokio::spawn(async move {
+                        let ev = match updater::apply_release_update(
+                            &url,
+                            sha256.as_deref(),
+                            sha256_url.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(()) => BgEvent::UpdateNotice(UpdateNotice::AutoApplied { version }),
+                            Err(e) => BgEvent::ManualUpdateCheck(Err(e)),
+                        };
+                        let _ = tx.send(ev);
+                    });
+                }
+                Ok(Some(AvailableUpdate::Release { version, .. })) => {
+                    self.update_notice = Some(UpdateNotice::ManualAvailable {
+                        version: version.clone(),
+                    });
+                    self.status = format!("Update v{version} ready — press 'U' again to update via cargo");
+                }
+                Ok(Some(AvailableUpdate::SourceCommit { sha })) => {
+                    let short_sha = sha[..sha.len().min(7)].to_owned();
+                    self.update_notice = Some(UpdateNotice::SourceAvailable {
+                        short_sha: short_sha.clone(),
+                    });
+                    self.status = format!("New commit ({short_sha}) — press 'U' again to update via cargo");
+                }
+                Err(e) => {
+                    self.status = format!("Update check failed: {e}");
+                }
+            },
+            BgEvent::LyricsLoaded { video_id, data } => {
+                self.lyrics_cache.insert(video_id.clone(), data.clone());
+                if self.lyrics_video_id.as_deref() == Some(video_id.as_str()) {
+                    self.lyrics_state = LyricsState::Loaded(data);
+                    self.lyrics_scroll = 0;
+                }
+            }
+        }
+    }
+
+    pub fn trigger_update_action(&mut self) {
+        match self.update_notice.clone() {
+            Some(UpdateNotice::AutoApplied { .. }) => {
+                self.exit_action = Some(ExitAction::Restart);
+                self.should_quit = true;
+            }
+            Some(UpdateNotice::NeedsElevation { version }) => {
+                self.status = if cfg!(windows) {
+                    format!("Update v{version} needs Admin — run: limusic-tui --update")
+                } else {
+                    format!("Update v{version} needs root — run: sudo limusic-tui --update")
+                };
+            }
+            Some(UpdateNotice::ManualAvailable { .. })
+            | Some(UpdateNotice::SourceAvailable { .. }) => {
+                self.exit_action = Some(ExitAction::CargoUpdateAndRestart);
+                self.should_quit = true;
+            }
+            None => {
+                self.status = "Checking for updates...".to_owned();
+                let tx = self.bg_tx.clone();
+                tokio::spawn(async move {
+                    let res = updater::check_for_update().await;
+                    let _ = tx.send(BgEvent::ManualUpdateCheck(res));
+                });
+            }
+        }
+    }
+
+    pub fn on_anim_tick(&mut self) {
+        self.anim_tick = self.anim_tick.wrapping_add(1);
+        #[cfg(not(target_os = "linux"))]
+        if self.anim_tick % 8 == 0 {
+            if let Some(json) = self.player.audio_device_list_json() {
+                if self.mpv_device_monitor.observe_json(&json) {
+                    self.pause_for_output_unplug("Paused (earphones unplugged)");
+                }
             }
         }
     }

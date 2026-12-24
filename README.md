@@ -4,10 +4,11 @@ Terminal YouTube Music client forked from [SimoHypers/limusic](https://github.co
 
 ## Requirements
 
-- Rust toolchain (`cargo`, `rustc`)
-- `mpv` / `libmpv` (`libmpv.so.2` at runtime and link time)
+- Prebuilt GitHub Releases bundle everything needed on Windows (`limusic-tui.exe` + `libmpv-2.dll`), while Linux and macOS require `libmpv`:
   - Arch Linux: `sudo pacman -S mpv`
   - Debian / Ubuntu: `sudo apt install libmpv-dev` (or `libmpv2` at runtime)
+  - macOS: `brew install mpv`
+- Building from source also requires the Rust toolchain (`cargo`, `rustc`) — on Windows, generate `mpv.lib` from `libmpv-2.dll` and pass `RUSTFLAGS="-L native=<dir>"` with `libmpv-2.dll` next to `limusic-tui.exe`.
 
 ## Build & Install
 
@@ -21,11 +22,19 @@ cargo install --path crates/tui
 cargo install --git https://github.com/PranavDesai-Git/limusic-tui
 ```
 
-Run diagnostics:
+Run diagnostics or update:
 
 ```bash
 limusic-tui --diag
+limusic-tui --update   # check & install latest release or master commit
+limusic-tui --version
 ```
+
+`limusic-tui` automatically checks for updates in the background on every launch:
+
+- When a newer GitHub Release binary is published and the executable path is writable, it downloads, verifies SHA-256, and stages the update automatically (press `U` in the TUI to restart into it).
+- Otherwise it notifies you in the top/status bar so you can update with `U` or `limusic-tui --update`.
+- To disable background update checks, pass `--no-auto-update` or set `{"auto_update": false}` in `~/.config/limusic-tui/config.json`.
 
 ## Authentication (Optional)
 
@@ -39,7 +48,10 @@ limusic-tui --diag
 
 Press `?` inside the TUI to view all keybindings:
 
-- `1` / `2` / `3`: Library / Search / Queue tabs
+- `1` / `2` / `3` / `4` (`L`): Library / Search / Queue / Lyrics tabs
+- `v`: Toggle the vibing ASCII kitty panel on the right
+- `,` / `.`: Nudge lyrics sync `-0.25s` / `+0.25s`
+- `U`: Check / install update (or restart after auto-update)
 - `/`: Focus search bar
 - `j` / `k` or arrows, `g` / `G`, `Ctrl-d` / `Ctrl-u`: Navigate
 - `h` / `l` / `Tab`: Switch Library pane

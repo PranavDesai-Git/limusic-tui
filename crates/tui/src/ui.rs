@@ -1,5 +1,5 @@
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Tabs, Wrap},
@@ -7,9 +7,12 @@ use ratatui::{
 };
 
 use crate::app::{
-    App, DetailPage, InputMode, LibraryCategory, LibraryEntry, Modal, SearchEntry, Tab,
+    App, DetailPage, InputMode, LibraryCategory, LibraryEntry, LyricsState, Modal, SearchEntry,
+    Tab,
 };
+use crate::lyrics::{self, LyricWord, LyricsData};
 use crate::session::LastPlaylist;
+use crate::updater::UpdateNotice;
 
 pub fn draw(f: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -36,18 +39,37 @@ pub fn draw(f: &mut Frame, app: &App) {
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
-    let titles = vec!["[1] Library", "[2] Search", "[3] Queue"];
+    let titles = vec!["[1] Library", "[2] Search", "[3] Queue", "[4] Lyrics"];
     let selected = match app.tab {
         Tab::Library => 0,
         Tab::Search => 1,
         Tab::Queue => 2,
+        Tab::Lyrics => 3,
+    };
+    let update_badge = match &app.update_notice {
+        Some(UpdateNotice::AutoApplied { version }) => {
+            format!(" | [U: Restart v{version}]")
+        }
+        Some(UpdateNotice::NeedsElevation { version }) => {
+            format!(" | [v{version}: sudo --update]")
+        }
+        Some(UpdateNotice::ManualAvailable { version }) => {
+            format!(" | [U: Update v{version}]")
+        }
+        Some(UpdateNotice::SourceAvailable { short_sha }) => {
+            format!(" | [U: Update {short_sha}]")
+        }
+        None => String::new(),
     };
     let tabs = Tabs::new(titles)
         .select(selected)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" limusic-tui ({}) | ? Help ", app.auth_label)),
+                .title(format!(
+                    " limusic-tui ({}) | ? Help{} ",
+                    app.auth_label, update_badge
+                )),
         )
         .style(Style::default().fg(Color::Gray))
         .highlight_style(
@@ -59,15 +81,34 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_main(f: &mut Frame, app: &App, area: Rect) {
+    let min_width = if app.tab == Tab::Lyrics && app.detail_stack.is_empty() {
+        66
+    } else {
+        96
+    };
+    let show_kitty_pane = app.show_kitty && area.width >= min_width;
+
+    let content_area = if show_kitty_pane {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(38), Constraint::Length(28)])
+            .split(area);
+        draw_kitty(f, app, cols[1]);
+        cols[0]
+    } else {
+        area
+    };
+
     if let Some(detail) = app.detail_stack.last() {
-        draw_detail(f, detail, area);
+        draw_detail(f, detail, content_area);
         return;
     }
 
     match app.tab {
-        Tab::Library => draw_library(f, app, area),
-        Tab::Search => draw_search(f, app, area),
-        Tab::Queue => draw_queue(f, app, area),
+        Tab::Library => draw_library(f, app, content_area),
+        Tab::Search => draw_search(f, app, content_area),
+        Tab::Queue => draw_queue(f, app, content_area),
+        Tab::Lyrics => draw_lyrics(f, app, content_area),
     }
 }
 
@@ -459,14 +500,15 @@ fn draw_player_bar(f: &mut Frame, app: &App, area: Rect) {
         top_cols[1],
     );
 
+    let eff_pos = app.effective_position_secs();
     let ratio = if app.duration_secs > 0.0 {
-        (app.position_secs / app.duration_secs).clamp(0.0, 1.0)
+        (eff_pos / app.duration_secs).clamp(0.0, 1.0)
     } else {
         0.0
     };
     let time_label = format!(
         "{} / {}",
-        fmt_time(app.position_secs),
+        fmt_time(eff_pos),
         fmt_time(app.duration_secs)
     );
     let gauge = Gauge::default()
@@ -498,7 +540,9 @@ fn draw_help_popup(f: &mut Frame, area: Rect) {
         Line::from("  g / G               Jump to top / bottom"),
         Line::from("  Ctrl-d / Ctrl-u     Half-page down / up"),
         Line::from("  h / l, Tab          Switch pane (Library)"),
-        Line::from("  1 / 2 / 3           Switch tab (Library / Search / Queue)"),
+        Line::from("  1 / 2 / 3 / 4       Switch tab (Library / Search / Queue / Lyrics)"),
+        Line::from("  L / v               Open Lyrics tab / Toggle vibing kitty"),
+        Line::from("  , / .               Nudge lyrics sync -0.25s / +0.25s"),
         Line::from("  /                   Focus Search bar"),
         Line::from("  Enter               Play song / Open album, artist, playlist"),
         Line::from("  Esc / Backspace     Close detail view / Exit search insert mode"),
@@ -519,6 +563,7 @@ fn draw_help_popup(f: &mut Frame, area: Rect) {
         Line::from("  c / e / d           Create / Rename / Delete playlist (Library)"),
         Line::from("  d / J / K / e       Remove / Move down / Move up / Rename (Playlist)"),
         Line::from("  d / c               Remove / Clear (in Queue tab)"),
+        Line::from("  U                   Check / install update (or restart)"),
         Line::from("  ? / q               Toggle Help / Quit"),
     ];
 
@@ -531,6 +576,583 @@ fn draw_help_popup(f: &mut Frame, area: Rect) {
         )
         .wrap(Wrap { trim: false });
     f.render_widget(popup, popup_area);
+}
+
+fn draw_lyrics(f: &mut Frame, app: &App, area: Rect) {
+    let source_tag = match &app.lyrics_state {
+        LyricsState::Loaded(LyricsData::Synced {
+            source,
+            word_timed: true,
+            ..
+        }) => format!(" — {source} (word-synced)"),
+        LyricsState::Loaded(LyricsData::Synced { source, .. }) => format!(" — {source} (synced)"),
+        LyricsState::Loaded(LyricsData::Plain { source, .. }) => format!(" — {source} (plain)"),
+        _ => String::new(),
+    };
+    let offset_tag = if app.lyrics_offset_ms != 0 {
+        format!(" [{:+.2}s]", app.lyrics_offset_ms as f64 / 1000.0)
+    } else {
+        String::new()
+    };
+    let title = format!(" Lyrics{source_tag}{offset_tag} (,/.: sync, v: kitty) ");
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let Some(track) = app.current_track() else {
+        let p = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "♪ Play a song to see lyrics here ♪",
+                Style::default().fg(Color::Cyan),
+            )),
+        ])
+        .alignment(Alignment::Center);
+        f.render_widget(p, inner);
+        return;
+    };
+
+    if inner.height < 3 || inner.width < 10 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(inner);
+
+    let note = ["♪", "♫", "*", "~"][((app.anim_tick / 6) as usize) % 4];
+    let header_line = Line::from(vec![
+        Span::styled(format!(" {note} "), Style::default().fg(Color::LightMagenta)),
+        Span::styled(
+            track.title.as_str(),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" — {}", track.artists),
+            Style::default().fg(Color::Gray),
+        ),
+    ]);
+    let divider = Line::from(Span::styled(
+        " ".repeat(inner.width as usize).replace(' ', "─"),
+        Style::default().fg(Color::DarkGray),
+    ));
+    f.render_widget(Paragraph::new(vec![header_line, divider]), chunks[0]);
+
+    let body = chunks[1];
+    match &app.lyrics_state {
+        LyricsState::Idle | LyricsState::Loading => {
+            let phase = (app.anim_tick as usize / 4) % 4;
+            let dots = match phase {
+                0 => ".  ",
+                1 => ".. ",
+                2 => "...",
+                _ => " ..",
+            };
+            let spinner = ["♪", "♫", "✧", "♫"][phase];
+            let msg = Line::from(vec![
+                Span::styled(format!("{spinner} "), Style::default().fg(Color::LightMagenta)),
+                Span::styled(
+                    format!("Fetching lyrics{dots}"),
+                    Style::default().fg(Color::Cyan),
+                ),
+            ]);
+            let pad = body.height / 2;
+            let mut lines = vec![Line::from(""); pad as usize];
+            lines.push(msg);
+            f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body);
+        }
+        LyricsState::Loaded(LyricsData::Unavailable) => {
+            let pad = body.height / 2;
+            let mut lines = vec![Line::from(""); pad as usize];
+            lines.push(Line::from(Span::styled(
+                "No lyrics found for this track ( =^.^= )",
+                Style::default().fg(Color::DarkGray),
+            )));
+            f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), body);
+        }
+        LyricsState::Loaded(LyricsData::Plain { lines, footer, .. }) => {
+            let max_w = (body.width as usize).saturating_sub(4).max(12);
+            let mut rendered: Vec<Line> = Vec::new();
+            for l in lines {
+                if l.trim().is_empty() {
+                    rendered.push(Line::from(""));
+                } else {
+                    for seg in wrap_text(l, max_w) {
+                        rendered.push(Line::from(Span::styled(
+                            seg,
+                            Style::default().fg(Color::White),
+                        )));
+                    }
+                }
+            }
+            if let Some(foot) = footer {
+                rendered.push(Line::from(""));
+                for seg in wrap_text(foot, max_w) {
+                    rendered.push(Line::from(Span::styled(
+                        seg,
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
+            }
+            let max_scroll = rendered.len().saturating_sub(body.height as usize);
+            let start = app.lyrics_scroll.min(max_scroll);
+            let visible: Vec<Line> = rendered
+                .into_iter()
+                .skip(start)
+                .take(body.height as usize)
+                .collect();
+            f.render_widget(Paragraph::new(visible).alignment(Alignment::Center), body);
+        }
+        LyricsState::Loaded(LyricsData::Synced { lines, .. }) => {
+            let pos_ms = (app.effective_position_secs() * 1000.0) as i64 + app.lyrics_offset_ms;
+            let active = lyrics::active_lyric_index(lines, pos_ms);
+            let max_w = (body.width as usize).saturating_sub(6).max(12);
+
+            let mut rows: Vec<Line> = Vec::new();
+            let mut active_row_center: usize = 0;
+
+            if active.is_none() {
+                rows.push(animated_interlude_line(app.anim_tick));
+                rows.push(Line::from(""));
+            }
+
+            let anim_step = (app.anim_tick / 4) as usize;
+            let prefix_sym = ["♪ ", "♫ ", "✧ ", "~ "][anim_step % 4];
+            let prefix_color = [
+                Color::LightMagenta,
+                Color::LightCyan,
+                Color::Yellow,
+                Color::LightMagenta,
+            ][anim_step % 4];
+
+            for (i, line) in lines.iter().enumerate() {
+                let is_active = active == Some(i);
+                let is_past = active.is_some_and(|a| i < a);
+                let text = line.text.trim();
+
+                if is_active {
+                    active_row_center = rows.len();
+                    if text.is_empty() {
+                        rows.push(animated_interlude_line(app.anim_tick));
+                    } else {
+                        let line_end = line.end_time_ms.unwrap_or_else(|| {
+                            lines
+                                .get(i + 1)
+                                .map(|n| n.time_ms)
+                                .unwrap_or_else(|| line.time_ms.saturating_add(4000))
+                        });
+                        let synth;
+                        let words: &[LyricWord] = match line.words.as_deref() {
+                            Some(w) if !w.is_empty() => w,
+                            _ => {
+                                synth = lyrics::synthesize_line_words(text, line.time_ms, line_end);
+                                &synth
+                            }
+                        };
+                        rows.extend(render_variable_fill_words(
+                            words,
+                            pos_ms.max(0) as u64,
+                            max_w,
+                            prefix_sym,
+                            prefix_color,
+                        ));
+                    }
+                    rows.push(Line::from(""));
+                } else {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let style = if is_past {
+                        Style::default().fg(Color::DarkGray)
+                    } else if active.is_some_and(|a| i == a + 1) {
+                        Style::default().fg(Color::Gray)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    };
+                    for seg in wrap_text(text, max_w) {
+                        rows.push(Line::from(Span::styled(seg, style)));
+                    }
+                }
+            }
+
+            let h = body.height as usize;
+            let start = if active.is_some() {
+                active_row_center
+                    .saturating_sub(h / 2)
+                    .min(rows.len().saturating_sub(h))
+            } else {
+                0
+            };
+            let visible: Vec<Line> = rows.into_iter().skip(start).take(h).collect();
+            f.render_widget(Paragraph::new(visible).alignment(Alignment::Center), body);
+        }
+    }
+}
+
+fn render_variable_fill_words(
+    words: &[LyricWord],
+    pos_ms: u64,
+    max_w: usize,
+    prefix_sym: &'static str,
+    prefix_color: Color,
+) -> Vec<Line<'static>> {
+    // Group syllables that share a word (no whitespace boundary) so wrapping never splits mid-word.
+    let mut groups: Vec<&[LyricWord]> = Vec::new();
+    let mut start = 0;
+    for (idx, w) in words.iter().enumerate() {
+        let ends_with_ws = w.text.chars().last().is_some_and(char::is_whitespace);
+        let next_starts_ws = words
+            .get(idx + 1)
+            .and_then(|n| n.text.chars().next())
+            .is_some_and(char::is_whitespace);
+        if ends_with_ws || next_starts_ws || idx + 1 == words.len() {
+            groups.push(&words[start..=idx]);
+            start = idx + 1;
+        }
+    }
+
+    let mut visual_rows: Vec<Vec<&LyricWord>> = Vec::new();
+    let mut cur_row: Vec<&LyricWord> = Vec::new();
+    let mut cur_len = 0usize;
+
+    for grp in groups {
+        let grp_len: usize = grp.iter().map(|w| w.text.chars().count()).sum();
+        if cur_len > 0 && cur_len + grp_len > max_w {
+            visual_rows.push(std::mem::take(&mut cur_row));
+            cur_len = 0;
+        }
+        for w in grp {
+            cur_len += w.text.chars().count();
+            cur_row.push(w);
+        }
+    }
+    if !cur_row.is_empty() {
+        visual_rows.push(cur_row);
+    }
+
+    let mut out = Vec::with_capacity(visual_rows.len());
+    for (r_idx, row_words) in visual_rows.into_iter().enumerate() {
+        let mut spans = Vec::new();
+        if r_idx == 0 {
+            spans.push(Span::styled(
+                prefix_sym,
+                Style::default()
+                    .fg(prefix_color)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::raw("  "));
+        }
+
+        for w in row_words {
+            let chars: Vec<char> = w.text.chars().collect();
+            let take = if pos_ms >= w.end_ms {
+                chars.len()
+            } else if pos_ms <= w.start_ms {
+                0
+            } else {
+                let span = w.end_ms.saturating_sub(w.start_ms).max(1) as f64;
+                let frac = (pos_ms.saturating_sub(w.start_ms) as f64 / span).clamp(0.0, 1.0);
+                (chars.len() as f64 * frac).round() as usize
+            };
+
+            let sung: String = chars[..take].iter().collect();
+            let rest: String = chars[take..].iter().collect();
+            let (sung_style, rest_style) = if w.bg {
+                (
+                    Style::default()
+                        .fg(Color::LightMagenta)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(Color::DarkGray),
+                )
+            } else {
+                (
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                    Style::default().fg(Color::Cyan),
+                )
+            };
+
+            if !sung.is_empty() {
+                spans.push(Span::styled(sung, sung_style));
+            }
+            if !rest.is_empty() {
+                spans.push(Span::styled(rest, rest_style));
+            }
+        }
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+fn animated_interlude_line(anim_tick: u64) -> Line<'static> {
+    let pos = (anim_tick as usize / 4) % 5;
+    let mut spans = Vec::new();
+    for i in 0..5 {
+        if i > 0 {
+            spans.push(Span::raw("  "));
+        }
+        if i == pos {
+            let sym = if (anim_tick / 4) % 2 == 0 { "♪" } else { "♫" };
+            spans.push(Span::styled(
+                sym,
+                Style::default()
+                    .fg(Color::LightMagenta)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled("·", Style::default().fg(Color::DarkGray)));
+        }
+    }
+    Line::from(spans)
+}
+
+fn draw_kitty(f: &mut Frame, app: &App, area: Rect) {
+    let vibing = app.is_playing && !app.is_paused;
+    let border_color = if vibing {
+        match (app.anim_tick / 8) % 3 {
+            0 => Color::LightMagenta,
+            1 => Color::Cyan,
+            _ => Color::LightCyan,
+        }
+    } else if app.loading {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color))
+        .title(" Kitty ♪ ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if inner.height < 8 || inner.width < 18 {
+        return;
+    }
+
+    let step = (app.anim_tick / 4) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+
+    if vibing {
+        let f_idx = step % 4;
+        let note_rows = [
+            ("   ♪         *   ", "       ♫    .    "),
+            ("     ♫   .     ♪ ", "  *        ♪     "),
+            ("  *    ♪      ♫  ", "     ♪        *  "),
+            ("     ♪     ♫   . ", "  ♫     *        "),
+        ];
+        let (n1, n2) = note_rows[f_idx];
+        let bounce = if f_idx % 2 == 0 { "" } else { " " };
+
+        let faces = [
+            "( ^w^ )",
+            "( ^o^ )",
+            "( ~w^ )",
+            "( -w- )",
+        ];
+        let paws = [
+            "/(> ♪ )\\",
+            "/( ♫ <)\\",
+            "/(> * <)\\",
+            "/( ♪  )\\",
+        ];
+        let tails = ["~ ", " ~", "~'", "~~"];
+        let mouth_ch = ["u", "w", "-", "v"];
+
+        lines.push(Line::from(Span::styled(
+            n1,
+            Style::default().fg(Color::LightMagenta),
+        )));
+        lines.push(Line::from(Span::styled(
+            n2,
+            Style::default().fg(Color::Cyan),
+        )));
+        if f_idx % 2 == 1 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("{bounce}.-----."),
+            Style::default().fg(Color::Cyan),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{bounce}_/ "), Style::default().fg(Color::Cyan)),
+            Span::styled("/\\_/\\", Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled(" \\_", Style::default().fg(Color::Cyan)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{bounce}| |"), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                faces[f_idx],
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("| |", Style::default().fg(Color::Cyan)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{bounce}|_| "), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("\\ {} /", mouth_ch[f_idx]),
+                Style::default().fg(Color::LightMagenta),
+            ),
+            Span::styled(" |_|", Style::default().fg(Color::Cyan)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!("{bounce}{}", paws[f_idx]),
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled(format!("{bounce}(\")_(\")"), Style::default().fg(Color::White)),
+            Span::styled(tails[f_idx], Style::default().fg(Color::LightMagenta)),
+        ]));
+        if f_idx % 2 == 0 {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(""));
+        lines.push(eq_bar_line(step, true));
+        lines.push(Line::from(""));
+        let vibe_msg = match (step / 2) % 3 {
+            0 => "♪ vibing...",
+            1 => "♫ jammin'!",
+            _ => "✧ feelin' it",
+        };
+        lines.push(Line::from(Span::styled(
+            vibe_msg,
+            Style::default().fg(Color::LightMagenta),
+        )));
+    } else if app.is_paused {
+        let z_idx = (step / 2) % 4;
+        let z1 = ["           z     ", "         z   Z   ", "       z   Z   z ", "           Z     "][z_idx];
+        lines.push(Line::from(Span::styled(z1, Style::default().fg(Color::DarkGray))));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(".-----.", Style::default().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled("_/ /\\_/\\ \\_", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled("| |( -.- )| |", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled("|_| \\ _ / |_|", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled("/(   )\\", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled("(\")_(\")___~", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(""));
+        lines.push(eq_bar_line(step, false));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "zZz paused...",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if app.loading {
+        let eyes = if step % 2 == 0 { "( o.o )" } else { "( O.o )" };
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(".-----.", Style::default().fg(Color::Yellow))));
+        lines.push(Line::from(Span::styled("_/ /\\_/\\ \\_", Style::default().fg(Color::White))));
+        lines.push(Line::from(Span::styled(format!("| |{eyes}| |"), Style::default().fg(Color::White))));
+        lines.push(Line::from(Span::styled("|_| \\ o / |_|", Style::default().fg(Color::White))));
+        lines.push(Line::from(Span::styled("/(   )\\", Style::default().fg(Color::White))));
+        lines.push(Line::from(Span::styled("(\")_(\")~", Style::default().fg(Color::White))));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "tuning in...",
+            Style::default().fg(Color::Yellow),
+        )));
+    } else {
+        let blink = (step % 12) == 0;
+        let eyes = if blink { "( -w- )" } else { "( ^w^ )" };
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(".-----.", Style::default().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled("_/ /\\_/\\ \\_", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled(format!("| |{eyes}| |"), Style::default().fg(Color::White))));
+        lines.push(Line::from(Span::styled("|_| \\ w / |_|", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled("/(   )\\", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(Span::styled("(\")_(\")~", Style::default().fg(Color::Gray))));
+        lines.push(Line::from(""));
+        lines.push(eq_bar_line(step, false));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "ready for tunes",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    let top_pad = inner.height.saturating_sub(lines.len() as u16) / 2;
+    let mut padded = vec![Line::from(""); top_pad as usize];
+    padded.extend(lines);
+    f.render_widget(Paragraph::new(padded).alignment(Alignment::Center), inner);
+}
+
+fn eq_bar_line(step: usize, active: bool) -> Line<'static> {
+    const BARS: [&str; 7] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇"];
+    if !active {
+        return Line::from(Span::styled(
+            "▁ ▁ ▁ ▁ ▁ ▁ ▁",
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+    let colors = [
+        Color::Cyan,
+        Color::LightCyan,
+        Color::LightMagenta,
+        Color::White,
+        Color::LightMagenta,
+        Color::LightCyan,
+        Color::Cyan,
+    ];
+    let mut spans = Vec::new();
+    for i in 0..7 {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let h = ((step * 3 + i * 5 + ((step + i) % 3) * 2) % 6) + 1;
+        spans.push(Span::styled(BARS[h], Style::default().fg(colors[i])));
+    }
+    Line::from(spans)
+}
+
+fn wrap_text(text: &str, max_width: usize) -> Vec<String> {
+    if max_width == 0 || text.chars().count() <= max_width {
+        return vec![text.to_owned()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut cur_len = 0;
+
+    for word in text.split_whitespace() {
+        let w_len = word.chars().count();
+        if cur_len == 0 {
+            if w_len <= max_width {
+                current.push_str(word);
+                cur_len = w_len;
+            } else {
+                for ch in word.chars() {
+                    if cur_len == max_width {
+                        lines.push(std::mem::take(&mut current));
+                        cur_len = 0;
+                    }
+                    current.push(ch);
+                    cur_len += 1;
+                }
+            }
+        } else if cur_len + 1 + w_len <= max_width {
+            current.push(' ');
+            current.push_str(word);
+            cur_len += 1 + w_len;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+            cur_len = w_len;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 fn draw_modal(f: &mut Frame, modal: &Modal, area: Rect) {

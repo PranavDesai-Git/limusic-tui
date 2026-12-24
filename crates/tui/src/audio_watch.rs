@@ -1,11 +1,15 @@
+#[cfg(target_os = "linux")]
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::app::BgEvent;
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PortInfo {
     name: String,
@@ -14,6 +18,7 @@ struct PortInfo {
     available: bool,
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SinkSnapshot {
     name: String,
@@ -26,12 +31,90 @@ struct SinkSnapshot {
     bus: Option<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioSnapshot {
     pub default_sink: String,
     pub is_headphone: bool,
     pub is_internal_speaker: bool,
     pub all_sink_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MpvAudioDevice {
+    pub name: String,
+    pub description: String,
+    pub is_headphone: bool,
+}
+
+/// Fallback cross-platform audio device monitor (used on Windows/macOS via mpv's
+/// `audio-device-list` property, alongside `PlayerEvent::AudioDeviceLost`).
+#[derive(Debug, Default)]
+pub struct MpvDeviceMonitor {
+    prev: Option<Vec<MpvAudioDevice>>,
+}
+
+impl MpvDeviceMonitor {
+    pub fn observe_json(&mut self, json: &str) -> bool {
+        let Some(curr) = parse_mpv_audio_devices(json) else {
+            return false;
+        };
+        let should_pause = match self.prev.as_deref() {
+            Some(prev) => should_pause_on_mpv_devices_change(prev, &curr),
+            None => false,
+        };
+        self.prev = Some(curr);
+        should_pause
+    }
+}
+
+pub fn parse_mpv_audio_devices(json: &str) -> Option<Vec<MpvAudioDevice>> {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let description = entry
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        // Skip generic alias entries like "auto", "wasapi", "coreaudio", "pulse", etc.
+        if name == "auto" || !name.contains('/') {
+            continue;
+        }
+        let is_headphone =
+            contains_headphone_hint(&description) || contains_headphone_hint(name);
+        out.push(MpvAudioDevice {
+            name: name.to_owned(),
+            description,
+            is_headphone,
+        });
+    }
+    Some(out)
+}
+
+pub fn should_pause_on_mpv_devices_change(
+    prev: &[MpvAudioDevice],
+    curr: &[MpvAudioDevice],
+) -> bool {
+    // 1. Any headphone/headset endpoint that was present disappeared.
+    let headphone_removed = prev
+        .iter()
+        .any(|p| p.is_headphone && !curr.iter().any(|c| c.name == p.name));
+    if headphone_removed {
+        return true;
+    }
+
+    // 2. Default (first concrete) endpoint switched from headphones to a non-headphone output.
+    if let (Some(p0), Some(c0)) = (prev.first(), curr.first()) {
+        if p0.is_headphone && !c0.is_headphone {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Spawn a background watcher that notifies the app whenever earphones/headphones are unplugged
@@ -96,6 +179,7 @@ fn run_pactl_watcher(tx: UnboundedSender<BgEvent>) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_relevant_subscribe_line(line: &str) -> bool {
     // Ignore per-stream `sink-input` events (volume/play/pause) so we only react to device,
     // port, card, or default-server changes.
@@ -129,6 +213,7 @@ fn read_audio_snapshot() -> Option<AudioSnapshot> {
     snapshot_from_text(&text, default_sink.as_deref())
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn should_pause_on_transition(
     prev: Option<&AudioSnapshot>,
     curr: Option<&AudioSnapshot>,
@@ -171,6 +256,7 @@ fn contains_headphone_hint(s: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_speaker_like(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     ["speaker", "lineout", "line-out", "hdmi", "spdif", "tv"]
@@ -178,6 +264,7 @@ fn is_speaker_like(s: &str) -> bool {
         .any(|kw| lower.contains(kw))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn classify_sink(sink: &SinkSnapshot) -> (bool, bool) {
     if let Some(active) = &sink.active_port {
         if let Some(port) = sink.ports.iter().find(|p| &p.name == active) {
@@ -240,6 +327,7 @@ fn classify_sink(sink: &SinkSnapshot) -> (bool, bool) {
     (false, false)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn select_snapshot(sinks: Vec<SinkSnapshot>, default_sink: Option<&str>) -> Option<AudioSnapshot> {
     if sinks.is_empty() {
         return None;
@@ -258,6 +346,7 @@ fn select_snapshot(sinks: Vec<SinkSnapshot>, default_sink: Option<&str>) -> Opti
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn snapshot_from_json(json_str: &str, default_sink: Option<&str>) -> Option<AudioSnapshot> {
     let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
     let arr = val.as_array()?;
@@ -329,6 +418,7 @@ fn snapshot_from_json(json_str: &str, default_sink: Option<&str>) -> Option<Audi
     select_snapshot(sinks, default_sink)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn snapshot_from_text(text: &str, default_sink: Option<&str>) -> Option<AudioSnapshot> {
     let mut sinks = Vec::new();
     let mut cur: Option<SinkSnapshot> = None;
@@ -566,5 +656,30 @@ Sink #57
         assert!(is_relevant_subscribe_line("Event 'change' on server #0"));
         assert!(is_relevant_subscribe_line("Event 'change' on card #47"));
         assert!(!is_relevant_subscribe_line("Event 'change' on sink-input #123"));
+    }
+
+    #[test]
+    fn mpv_device_monitor_detects_windows_and_macos_unplug() {
+        let mut mon = MpvDeviceMonitor::default();
+        let with_hp = serde_json::json!([
+            {"name": "auto", "description": "Autoselect device"},
+            {"name": "wasapi", "description": "Default (wasapi)"},
+            {"name": "wasapi/{111}", "description": "Headphones (Realtek(R) Audio)"},
+            {"name": "wasapi/{222}", "description": "Speakers (Realtek(R) Audio)"}
+        ])
+        .to_string();
+        let without_hp = serde_json::json!([
+            {"name": "auto", "description": "Autoselect device"},
+            {"name": "wasapi", "description": "Default (wasapi)"},
+            {"name": "wasapi/{222}", "description": "Speakers (Realtek(R) Audio)"}
+        ])
+        .to_string();
+
+        // Initial snapshot never pauses.
+        assert!(!mon.observe_json(&with_hp));
+        // Unplugging headphones pauses.
+        assert!(mon.observe_json(&without_hp));
+        // Plugging back in does NOT pause.
+        assert!(!mon.observe_json(&with_hp));
     }
 }
