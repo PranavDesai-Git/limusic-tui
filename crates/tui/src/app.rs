@@ -219,6 +219,7 @@ pub enum BgEvent {
     },
     PlaylistOp(Result<PlaylistOpDone, String>),
     PickerPlaylistsLoaded(Vec<LastPlaylist>),
+    AudioOutputUnplugged,
 }
 
 pub struct App {
@@ -1275,10 +1276,21 @@ impl App {
                 self.status = format!("Track failed: {err}");
                 self.next_track();
             }
+            PlayerEvent::AudioDeviceLost => {
+                self.pause_for_output_unplug("Paused (audio device lost)");
+            }
             PlayerEvent::Error(err) => {
                 self.status = format!("Player error: {err}");
             }
             _ => {}
+        }
+    }
+
+    fn pause_for_output_unplug(&mut self, reason: &str) {
+        if self.is_playing || (!self.player.is_idle() && !self.player.is_paused()) {
+            let _ = self.player.pause();
+            self.is_paused = true;
+            self.status = reason.to_owned();
         }
     }
 
@@ -1513,6 +1525,9 @@ impl App {
                         }
                     }
                 }
+            }
+            BgEvent::AudioOutputUnplugged => {
+                self.pause_for_output_unplug("Paused (earphones unplugged)");
             }
         }
     }

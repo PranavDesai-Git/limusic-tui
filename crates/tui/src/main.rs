@@ -1,4 +1,5 @@
 mod app;
+mod audio_watch;
 mod resolver;
 mod session;
 mod ui;
@@ -53,6 +54,7 @@ async fn main() -> Result<()> {
         .expect("player events channel available");
 
     let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgEvent>();
+    audio_watch::spawn(bg_tx.clone());
 
     let auth_label = if it.is_logged_in() {
         format!("signed in: {}", loaded.source)
