@@ -40,6 +40,7 @@ pub struct AudioSnapshot {
     pub all_sink_names: Vec<String>,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MpvAudioDevice {
     pub name: String,
@@ -49,11 +50,13 @@ pub struct MpvAudioDevice {
 
 /// Fallback cross-platform audio device monitor (used on Windows/macOS via mpv's
 /// `audio-device-list` property, alongside `PlayerEvent::AudioDeviceLost`).
+#[cfg(any(not(target_os = "linux"), test))]
 #[derive(Debug, Default)]
 pub struct MpvDeviceMonitor {
     prev: Option<Vec<MpvAudioDevice>>,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 impl MpvDeviceMonitor {
     pub fn observe_json(&mut self, json: &str) -> bool {
         let Some(curr) = parse_mpv_audio_devices(json) else {
@@ -68,6 +71,7 @@ impl MpvDeviceMonitor {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 pub fn parse_mpv_audio_devices(json: &str) -> Option<Vec<MpvAudioDevice>> {
     let arr: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
     let mut out = Vec::new();
@@ -95,6 +99,7 @@ pub fn parse_mpv_audio_devices(json: &str) -> Option<Vec<MpvAudioDevice>> {
     Some(out)
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 pub fn should_pause_on_mpv_devices_change(
     prev: &[MpvAudioDevice],
     curr: &[MpvAudioDevice],

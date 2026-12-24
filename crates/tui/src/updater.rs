@@ -12,7 +12,7 @@ use crate::app::BgEvent;
 pub const REPO_OWNER: &str = "PranavDesai-Git";
 pub const REPO_NAME: &str = "limusic-tui";
 pub const REPO_GIT_URL: &str = "https://github.com/PranavDesai-Git/limusic-tui";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT_VERSION: &str = env!("LIMUSIC_VERSION");
 pub const GIT_SHA: &str = env!("LIMUSIC_GIT_SHA");
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -221,6 +221,8 @@ fn build_http_client() -> Result<reqwest::Client, String> {
 struct GhRelease {
     tag_name: String,
     #[serde(default)]
+    target_commitish: String,
+    #[serde(default)]
     prerelease: bool,
     #[serde(default)]
     draft: bool,
@@ -251,6 +253,9 @@ pub async fn check_for_update() -> Result<Option<AvailableUpdate>, String> {
 
     let rel: GhRelease = resp.json().await.map_err(|e| e.to_string())?;
     if rel.draft || rel.prerelease {
+        return Ok(None);
+    }
+    if !GIT_SHA.is_empty() && rel.target_commitish == GIT_SHA {
         return Ok(None);
     }
     let clean_version = rel.tag_name.trim_start_matches('v').to_owned();
